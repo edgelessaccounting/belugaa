@@ -1,0 +1,151 @@
+// Zoho Books > Settings > Automation > Schedules > New Schedule
+// Name: syncCbuaeRates   Frequency: Daily, every day, 22:00 (org time, Asia/Dubai)
+// Connection needed: books_conn (Zoho OAuth: ZohoBooks.settings.READ, .CREATE, .UPDATE)
+//
+// Saves the official CBUAE rate(s) in this Books org, dated the day CBUAE
+// published them. Weekends/holidays: nothing new is saved and Books keeps
+// using the latest rate on or before the invoice date. Emails on any failure
+// or if the rate is stale. Same script works in every org: only CONFIG changes.
+
+// ===== CONFIG =====
+rateUrl = "https://raw.githubusercontent.com/GITHUB_OWNER/REPO_NAME/main/public/rate.json";
+currencies = {"EUR"};                        // add "USD","GBP" if needed
+notifyEmail = "accounts@client-domain.com";  // failure / stale-rate alerts
+staleAfterDays = 4;                          // alert if CBUAE hasn't published for this long
+booksApi = "https://www.zohoapis.com/books/v3";   // .eu / .in / .com.au for other data centres
+// ==================
+orgId = organization.get("organization_id");
+orgName = organization.get("name");
+errors = List();
+results = List();
+try
+{
+	// 1. Latest CBUAE rates, scraped daily by GitHub Actions
+	rateResp = invokeurl
+	[
+		url :rateUrl
+		type :GET
+	];
+	data = rateResp.toString().toMap();
+	if(data == null || data.get("ok").toString() != "true" || data.get("rates") == null)
+	{
+		errors.add("CBUAE rate file is missing or invalid: " + rateResp);
+	}
+	else
+	{
+		rateDate = data.get("rateDate");
+		rates = data.get("rates");
+		// 2. This org's currencies
+		curResp = invokeurl
+		[
+			url :booksApi + "/settings/currencies?organization_id=" + orgId
+			type :GET
+			connection:"books_conn"
+		];
+		currencyIds = Map();
+		for each  c in curResp.get("currencies")
+		{
+			currencyIds.put(c.get("currency_code"),c.get("currency_id"));
+		}
+		for each  code in currencies
+		{
+			if(rates.get(code) == null)
+			{
+				errors.add("No CBUAE rate for " + code + " in rate.json");
+				continue;
+			}
+			if(!currencyIds.containKey(code))
+			{
+				errors.add(code + " is not enabled in " + orgName);
+				continue;
+			}
+			currencyId = currencyIds.get(code);
+			rate = rates.get(code).toDecimal();
+			// 3. Already saved for this CBUAE date?
+			listResp = invokeurl
+			[
+				url :booksApi + "/settings/currencies/" + currencyId + "/exchangerates?organization_id=" + orgId + "&from_date=" + rateDate
+				type :GET
+				connection:"books_conn"
+			];
+			existing = null;
+			if(listResp.get("exchange_rates") != null)
+			{
+				for each  er in listResp.get("exchange_rates")
+				{
+					if(er.get("effective_date") == rateDate)
+					{
+						existing = er;
+					}
+				}
+			}
+			body = Map();
+			body.put("currency_id",currencyId);
+			body.put("effective_date",rateDate);
+			body.put("rate",rate);
+			if(existing == null)
+			{
+				res = invokeurl
+				[
+					url :booksApi + "/settings/currencies/" + currencyId + "/exchangerates?organization_id=" + orgId
+					type :POST
+					parameters:body.toString()
+					connection:"books_conn"
+				];
+				if(res.get("code") == 0)
+				{
+					results.add("Saved " + code + " " + rate + " effective " + rateDate);
+				}
+				else
+				{
+					errors.add(code + ": Books rejected the new rate: " + res);
+				}
+			}
+			else if(existing.get("rate").toDecimal() != rate)
+			{
+				res = invokeurl
+				[
+					url :booksApi + "/settings/currencies/" + currencyId + "/exchangerates/" + existing.get("exchange_rate_id") + "?organization_id=" + orgId
+					type :PUT
+					parameters:body.toString()
+					connection:"books_conn"
+				];
+				if(res.get("code") == 0)
+				{
+					results.add("Corrected " + code + " for " + rateDate + " to " + rate);
+				}
+				else
+				{
+					errors.add(code + ": Books rejected the correction: " + res);
+				}
+			}
+			else
+			{
+				results.add(code + " " + rate + " for " + rateDate + " already saved (no new CBUAE rate)");
+			}
+		}
+		// 4. Stale check: long holidays or the scraper is down
+		daysOld = daysBetween(rateDate.toDate("yyyy-MM-dd"),zoho.currentdate);
+		if(daysOld > staleAfterDays)
+		{
+			errors.add("Latest CBUAE rate is " + daysOld + " days old (" + rateDate + "). Check the GitHub Actions runs.");
+		}
+	}
+}
+catch (e)
+{
+	errors.add("Unexpected error: " + e);
+}
+info results;
+// 5. Notify on any failure
+if(errors.size() > 0)
+{
+	info errors;
+	sendmail
+	[
+		from :zoho.adminuserid
+		to :notifyEmail
+		subject :"CBUAE rate update needs attention - " + orgName
+		message :errors.toString("<br>") + "<br><br>The last good rate stays in Zoho Books until this is fixed."
+	]
+}
