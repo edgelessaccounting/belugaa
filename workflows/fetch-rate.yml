@@ -1,0 +1,85 @@
+name: CBUAE rate to Zoho Books
+
+on:
+  schedule:
+    - cron: '30 14 * * 1-5'      # 14:30 UTC = 18:30 Dubai, Mon-Fri (CBUAE publishes ~18:05)
+    - cron: '30 16 * * 1-5'      # 16:30 UTC = 20:30 Dubai, retry if the first run was blocked
+    - cron: '0 6 * * *'          # 06:00 UTC = 10:00 Dubai daily: stale-rate check and catch-up
+  workflow_dispatch:             # run it manually from the Actions tab
+
+permissions:
+  contents: write                # commit rate.json / history.json
+  issues: write                  # open an alert issue when something fails
+
+concurrency:
+  group: cbuae-rate
+  cancel-in-progress: false
+
+jobs:
+  rate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - run: npm install
+      - run: npm test
+
+      - name: Scrape CBUAE
+        id: scrape
+        if: github.event.schedule != '0 6 * * *'
+        continue-on-error: true    # still push/check with the last good rate
+        run: |
+          npx playwright install --with-deps chromium
+          npm run scrape
+
+      - name: Commit rates
+        if: steps.scrape.outcome == 'success'
+        run: |
+          git config user.name  "github-actions"
+          git config user.email "actions@github.com"
+          git add public/rate.json public/history.json
+          git commit -m "Update CBUAE rates $(date -u +%Y-%m-%d)" || echo "no change"
+          git push
+
+      - name: Push to Zoho Books
+        id: push
+        continue-on-error: true
+        env:
+          ZOHO_CLIENT_ID: ${{ secrets.ZOHO_CLIENT_ID }}
+          ZOHO_CLIENT_SECRET: ${{ secrets.ZOHO_CLIENT_SECRET }}
+          ZOHO_REFRESH_TOKEN: ${{ secrets.ZOHO_REFRESH_TOKEN }}
+        run: npm run push
+
+      - name: Run summary
+        if: always()
+        run: |
+          [ -f push-summary.md ] && cat push-summary.md >> "$GITHUB_STEP_SUMMARY" || true
+          echo "Scrape: ${{ steps.scrape.outcome }} | Zoho push: ${{ steps.push.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Alert on failure
+        if: steps.scrape.outcome == 'failure' || steps.push.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Scrape: ${{ steps.scrape.outcome }} | Zoho push: ${{ steps.push.outcome }}"
+            echo
+            [ -f push-summary.md ] && cat push-summary.md
+            echo
+            echo "Run log: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo
+            echo "The last good CBUAE rate stays in Zoho Books until this is fixed."
+          } > alert.md
+          title="CBUAE rate update failed $(date -u +%Y-%m-%d)"
+          existing=$(gh issue list --state open --label rate-alert --json number --jq '.[0].number' || true)
+          gh label create rate-alert --color B60205 --description "CBUAE rate automation alert" 2>/dev/null || true
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file alert.md
+          else
+            gh issue create --title "$title" --label rate-alert --body-file alert.md
+          fi
+          exit 1                   # mark the run failed so GitHub emails too
