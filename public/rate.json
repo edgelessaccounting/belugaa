@@ -2,13 +2,13 @@
   "ok": true,
   "base": "AED",
   "quote": "AED per 1 unit of currency",
-  "rateDate": "2026-12-29",
-  "lastUpdated": "Tuesday 29 December 2026 06:05:15 PM",
+  "rateDate": "2026-12-30",
+  "lastUpdated": "Wednesday 30 December 2026 06:05:15 PM",
   "rates": {
-    "EUR": 3.919424,
+    "EUR": 3.896138,
     "USD": 3.6725,
-    "GBP": 4.696574
+    "GBP": 4.670134
   },
   "source": "https://www.centralbank.ae/en/forex-eibor/exchange-rates/",
-  "fetchedAt": "2026-12-29T22:18:09.255Z"
+  "fetchedAt": "2026-12-30T20:52:15.522Z"
 }
